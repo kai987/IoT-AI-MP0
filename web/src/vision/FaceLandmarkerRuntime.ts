@@ -144,6 +144,16 @@ export class FaceLandmarkerRuntime {
         delegate === "GPU" && typeof OffscreenCanvas !== "undefined"
           ? new OffscreenCanvas(1, 1)
           : undefined;
+      // ソフトウェア描画では CPU 推論を使う / 软件渲染时直接用 CPU，避免着色器预热阻塞。
+      if (canvas) {
+        const gl = canvas.getContext("webgl2", { failIfMajorPerformanceCaveat: true });
+        if (!gl) throw new Error("WebGL acceleration unavailable");
+        const info = gl.getExtension("WEBGL_debug_renderer_info");
+        if (info && /swiftshader|llvmpipe|softpipe|software rasterizer/i.test(String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)))) {
+          gl.getExtension("WEBGL_lose_context")?.loseContext();
+          throw new Error("Software WebGL renderer");
+        }
+      }
       return mediaPipe.FaceLandmarker.createFromOptions(fileset, {
         baseOptions: { modelAssetPath: modelUrl, delegate },
         runningMode: "VIDEO",

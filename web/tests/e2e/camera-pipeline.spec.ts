@@ -16,4 +16,20 @@ test("fake camera initializes the local Worker, MediaPipe, and ONNX pipeline", a
     timeout: 30_000,
   });
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  const worker = page.workers()[0];
+  await page.locator("video").evaluate(video => {
+    const stream = (video as HTMLVideoElement).srcObject as MediaStream;
+    const track = stream.getVideoTracks()[0]!;
+    track.stop();
+    track.dispatchEvent(new Event("ended"));
+  });
+  await expect(canvas).toHaveAttribute("data-game-state", "paused");
+  await expect.poll(() => page.locator("video").evaluate(video =>
+    ((video as HTMLVideoElement).srcObject as MediaStream | null)?.getVideoTracks()[0]?.readyState
+  )).toBe("live");
+  await expect(stats.locator("dd").nth(3)).toHaveText(/[1-9]\d*\.\d・顔 \d+/);
+  expect(page.workers()[0]).toBe(worker);
+  await expect(canvas).toHaveAttribute("data-game-state", "paused");
+  await page.keyboard.press("KeyP");
+  await expect(canvas).toHaveAttribute("data-game-state", "playing");
 });

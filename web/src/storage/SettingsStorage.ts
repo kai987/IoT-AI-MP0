@@ -1,4 +1,5 @@
 import { DEFAULT_GAME_SETTINGS } from "../game/Settings";
+import { DEFAULT_FEATURE_GATES, type FeatureGates } from "../game/ActionController";
 import type { ControlMode } from "../game/types";
 import { browserStorage, type StorageAdapter } from "./StorageAdapter";
 import { DEFAULT_THRESHOLDS, PRACTICE_EMOTIONS, type EmotionThresholds, type PerformanceProfile } from "../RuntimeSettings";
@@ -12,6 +13,7 @@ export interface UserSettings {
   readonly controlMode: ControlMode;
   readonly performanceProfile: PerformanceProfile;
   readonly emotionThresholds: EmotionThresholds;
+  readonly featureGates: FeatureGates;
 }
 
 interface StoredSettings extends UserSettings {
@@ -25,6 +27,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = Object.freeze({
   controlMode: "camera",
   performanceProfile: "balanced",
   emotionThresholds: DEFAULT_THRESHOLDS,
+  featureGates: DEFAULT_FEATURE_GATES,
 });
 
 export class SettingsStorage {
@@ -91,6 +94,10 @@ function normalizeSettings(settings: UserSettings): UserSettings {
         : null,
     controlMode: settings.controlMode === "keyboard" ? "keyboard" : "camera",
     performanceProfile: settings.performanceProfile === "economy" || settings.performanceProfile === "performance" ? settings.performanceProfile : "balanced",
+    featureGates: Object.fromEntries(Object.entries(DEFAULT_FEATURE_GATES).map(([key, fallback]) => {
+      const value = settings.featureGates?.[key as keyof FeatureGates];
+      return [key, Number.isFinite(value) && value >= 0.05 && value <= 1 ? value : fallback];
+    })) as FeatureGates,
     emotionThresholds: Object.fromEntries(PRACTICE_EMOTIONS.map((emotion) => {
       const value = settings.emotionThresholds?.[emotion];
       return [emotion, typeof value === "number" && Number.isFinite(value) ? Math.max(0.4, Math.min(0.85, value)) : DEFAULT_THRESHOLDS[emotion]];

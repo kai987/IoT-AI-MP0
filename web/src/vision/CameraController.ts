@@ -53,6 +53,7 @@ export class CameraController {
   private readonly mediaDevices: MediaDevices;
   private stream: MediaStream | null = null;
   private video: HTMLVideoElement | null = null;
+  private generation = 0;
 
   public constructor(mediaDevices?: MediaDevices) {
     this.mediaDevices = mediaDevices ?? defaultMediaDevices();
@@ -75,6 +76,7 @@ export class CameraController {
 
   public async start(options: CameraStartOptions): Promise<CameraInfo> {
     this.stop();
+    const generation = this.generation;
     const width = options.width ?? DEFAULT_CAMERA_WIDTH;
     const height = options.height ?? DEFAULT_CAMERA_HEIGHT;
     const frameRate = options.frameRate ?? DEFAULT_CAMERA_FRAME_RATE;
@@ -97,6 +99,11 @@ export class CameraController {
       throw describeCameraError(error);
     }
 
+    // 許可待ちの間にキャンセルされた場合 / 取消后才授权的流须立即释放。
+    if (generation !== this.generation) {
+      stream.getTracks().forEach(track => track.stop());
+      throw new CameraControllerError("カメラの起動をキャンセルしました。", "AbortError");
+    }
     this.stream = stream;
     this.video = options.video;
     const video = options.video;
@@ -107,8 +114,11 @@ export class CameraController {
     try {
       await video.play();
     } catch (error) {
-      this.stop();
+      if (generation === this.generation) this.stop();
       throw describeCameraError(error);
+    }
+    if (generation !== this.generation) {
+      throw new CameraControllerError("カメラの起動をキャンセルしました。", "AbortError");
     }
 
     const track = stream.getVideoTracks()[0];
@@ -120,14 +130,10 @@ export class CameraController {
       );
     }
     const settings = track.getSettings();
-    const devices = await this.getDevices();
-    const selected = devices.find(
-      (device) => device.deviceId === settings.deviceId,
-    );
     return {
       stream,
       deviceId: settings.deviceId ?? null,
-      label: selected?.label ?? track.label,
+      label: track.label,
       width: settings.width ?? video.videoWidth ?? width,
       height: settings.height ?? video.videoHeight ?? height,
       frameRate: settings.frameRate ?? null,
@@ -135,6 +141,7 @@ export class CameraController {
   }
 
   public stop(): void {
+    this.generation += 1;
     const stream = this.stream;
     const video = this.video;
     this.stream = null;

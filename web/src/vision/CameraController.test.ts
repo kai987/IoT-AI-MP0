@@ -3,6 +3,20 @@ import { describe, expect, it, vi } from "vitest";
 import { CameraController } from "./CameraController";
 
 describe("CameraController", () => {
+  it("releases permission granted after cancellation without attaching the stream", async () => {
+    let grant!: (stream: MediaStream) => void;
+    const pending = new Promise<MediaStream>(resolve => { grant = resolve; });
+    const stop = vi.fn();
+    const camera = new CameraController({ getUserMedia: () => pending } as unknown as MediaDevices);
+    const video = document.createElement("video");
+    const start = camera.start({ video });
+    camera.stop();
+    grant({ getTracks: () => [{ stop }] } as unknown as MediaStream);
+    await expect(start).rejects.toMatchObject({ causeName: "AbortError" });
+    expect(stop).toHaveBeenCalledOnce();
+    expect(camera.active).toBe(false);
+  });
+
   it("opens the requested device at the default ideal capture settings", async () => {
     const track = {
       label: "Built-in Camera",
