@@ -1,5 +1,5 @@
 import type { RefObject } from "react";
-import type { VisionStageTimings } from "../vision/types";
+import type { FacialFeatures, VisionStageTimings } from "../vision/types";
 
 interface NormalizedBox {
   readonly x: number;
@@ -9,6 +9,8 @@ interface NormalizedBox {
 }
 
 export interface CameraPanelSnapshot {
+  readonly features?: FacialFeatures | null;
+  readonly eligible?: boolean;
   readonly status: string;
   readonly emotion: string | null;
   readonly candidate: string | null;
@@ -25,6 +27,7 @@ export interface CameraPanelSnapshot {
   readonly analysisWidth?: number;
   readonly analysisHeight?: number;
   readonly startupSeconds?: number;
+  readonly startup?: { cameraMs: number; modelsMs: number; warmupMs: number };
   readonly latencyMs?: number;
   readonly captureMs?: number;
   readonly latencyP50Ms?: number;
@@ -107,6 +110,9 @@ export function CameraPanel({ videoRef, snapshot, onDisableCamera }: CameraPanel
           <div><dt>整列・品質</dt><dd>{milliseconds(snapshot.stageTimings?.alignmentQualityMs)}</dd></div>
           <div><dt>表情モデル</dt><dd>{milliseconds(snapshot.stageTimings?.classificationMs)}</dd></div>
           <div><dt>安定化</dt><dd>{milliseconds(snapshot.stageTimings?.smoothingMs)}</dd></div>
+          <div><dt>カメラ準備</dt><dd>{milliseconds(snapshot.startup?.cameraMs)}</dd></div>
+          <div><dt>モデル準備</dt><dd>{milliseconds(snapshot.startup?.modelsMs)}</dd></div>
+          <div><dt>初回推論</dt><dd>{milliseconds(snapshot.startup?.warmupMs)}</dd></div>
         </dl>
       </details>
     </aside>

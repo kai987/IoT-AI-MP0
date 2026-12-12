@@ -9,7 +9,7 @@ interface PerformanceSettings {
   readonly frameRate: number; // 撮影FPS / 摄像头请求帧率。
   readonly aiFps: number; // 初期推論FPS / AI自适应帧率初始值。
   readonly maxAiFps: number; // 推論上限 / AI自适应帧率上限。
-  readonly analyzeEveryNFrames: number; // Nフレームごとに解析 / 每N个摄像头帧尝试推理，同时受AI帧率和背压限制。
+  readonly analyzeEveryNFrames: number; // 要求FPSから解析上限を算出 / 用请求帧率换算分析上限，不再重复跳帧。
   readonly pixelRatio: number; // 描画倍率の上限 / 限制高DPI画布像素倍率，降低GPU负载。
 }
 
@@ -38,6 +38,8 @@ export const PERFORMANCE_PROFILES = {
 export type PerformanceProfile = keyof typeof PERFORMANCE_PROFILES;
 // 推論の監視 / 单帧超时及连续失败上限，防止旧结果无限续触发。
 export const VISION_HEALTH = {
+  cameraStallMs: 2500, // 映像が止まったら再接続 / 无新画面时尝试重连。
+  reconnectTimeoutMs: 8000, // 再接続の待ち時間 / 重连等待上限。
   frameTimeoutMs: 5_000, // 通常フレーム / 正常推理单帧超时（毫秒）。
   warmupTimeoutMs: 20_000, // 初回ウォームアップ / 第一次推理预热允许更长时间。
   maxConsecutiveErrors: 5, // 連続失敗上限 / 达到此次数后停止AI并显示恢复操作。

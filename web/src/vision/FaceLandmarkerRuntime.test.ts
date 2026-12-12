@@ -13,6 +13,28 @@ function point(x: number, y: number): NormalizedLandmark {
 }
 
 describe("FaceLandmarkerRuntime selection", () => {
+  it("avoids GPU shader warm-up on software WebGL", async () => {
+    const loseContext = vi.fn();
+    const gl = {
+      getParameter: () => "ANGLE SwiftShader",
+      getExtension: (name: string) => name === "WEBGL_lose_context" ? { loseContext } : { UNMASKED_RENDERER_WEBGL: 1 },
+    };
+    vi.stubGlobal("OffscreenCanvas", class { getContext() { return gl; } });
+    const createFromOptions = vi.fn().mockResolvedValue({ close: vi.fn() });
+    try {
+      const runtime = await FaceLandmarkerRuntime.create({
+        modelUrl: "/face.task", wasmRoot: "/mediapipe",
+        mediaPipe: {
+          FilesetResolver: { forVisionTasks: vi.fn().mockResolvedValue({}) },
+          FaceLandmarker: { createFromOptions },
+        } as unknown as NonNullable<FaceLandmarkerRuntimeOptions["mediaPipe"]>,
+      });
+      expect(loseContext).toHaveBeenCalledOnce();
+      expect(runtime.delegate).toBe("CPU");
+      expect(createFromOptions).toHaveBeenCalledOnce();
+      runtime.close();
+    } finally { vi.unstubAllGlobals(); }
+  });
   it("clamps normalized landmark bounds to the camera frame", () => {
     expect(
       calculateLandmarkBounds([point(-0.2, 0.1), point(0.8, 1.4)]),

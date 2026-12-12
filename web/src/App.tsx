@@ -7,7 +7,9 @@ import type { VisionControllerEvent } from "./vision/types";
 import type { CameraDevice } from "./vision/types";
 import { DEFAULT_GAME_SETTINGS } from "./game/Settings";
 import { PERFORMANCE_PROFILES, type EmotionThresholds, type PracticeEmotion } from "./RuntimeSettings";
-import { CalibrationPanel, type PracticeReport } from "./components/CalibrationPanel";
+import { CalibrationPanel } from "./components/CalibrationPanel";
+import { Calibration, type PracticeReport } from "./game/Calibration";
+import type { FeatureGates } from "./game/ActionController";
 
 type AppScreen = "menu" | "loading" | "game" | "practice" | "error";
 type ControlMode = "camera" | "keyboard";
@@ -48,7 +50,8 @@ export function App() {
   const lastVisionAt = useRef(Number.NEGATIVE_INFINITY);
   const lastVisionUiAt = useRef(0);
   const startupSeconds = useRef<number | undefined>(undefined);
-  const practiceMeasurement = useRef<{ startedAt: number; report: PracticeReport } | null>(null);
+  const practiceMeasurement = useRef<Calibration | null>(null);
+  const [featureGates, setFeatureGates] = useState(initialSettings.featureGates);
   const [practiceReport, setPracticeReport] = useState<PracticeReport | null>(null);
   const [performanceProfile, setPerformanceProfile] = useState(initialSettings.performanceProfile);
   const profile = PERFORMANCE_PROFILES[performanceProfile];
@@ -94,6 +97,8 @@ export function App() {
     visionRef.current = null;
     setVisionSnapshot(EMPTY_VISION_SNAPSHOT);
     lastVisionAt.current = Number.NEGATIVE_INFINITY;
+    lastVisionUiAt.current = -Infinity;
+    practiceMeasurement.current = null;
     startupSeconds.current = undefined;
     engineRef.current?.invalidateEmotion();
     if (vision !== null) {
@@ -103,6 +108,19 @@ export function App() {
 
   const applyVisionEvent = useCallback((event: VisionControllerEvent) => {
     if (event.type === "status") {
+      if (event.status === "reconnecting") {
+        const engine = engineRef.current;
+        if (engine?.state === GameState.Playing) engine.togglePause(performance.now() / 1000);
+        engine?.invalidateEmotion();
+        lastVisionAt.current = -Infinity;
+        lastVisionUiAt.current = -Infinity;
+        if (practiceMeasurement.current) {
+          practiceMeasurement.current = new Calibration();
+          setPracticeReport(null);
+        }
+        setVisionSnapshot({ ...EMPTY_VISION_SNAPSHOT, status: event.message });
+        return;
+      }
       setLoadingDetail(event.message);
       setVisionSnapshot((current) => ({ ...current, status: event.message }));
       return;
@@ -122,7 +140,7 @@ export function App() {
         engine.togglePause(performance.now() / 1000);
       }
       void stopVision();
-      setErrorTitle("AI推論を開始できませんでした");
+      setErrorTitle(event.message.startsWith("カメラ") ? "カメラを確認してください" : "AI推論を続けられませんでした");
       setErrorMessage(event.message);
       setScreen("error");
       return;
@@ -143,6 +161,9 @@ export function App() {
       aiFps: result.aiFps,
       backend: event.provider,
       primaryBox: result.faceBox,
+      features: stale ? null : result.features,
+      eligible: !stale && engineRef.current?.controller.canStart(result),
+      startup: visionRef.current?.startup,
       cameraWidth: result.cameraWidth,
       cameraHeight: result.cameraHeight,
       cameraFps: result.cameraFps,
@@ -159,11 +180,7 @@ export function App() {
       setVisionSnapshot(nextSnapshot);
       lastVisionUiAt.current = receivedAt;
     }
-    const measurement = practiceMeasurement.current;
-    if (measurement !== null && !measurement.report.finished && result.timestampMs >= measurement.startedAt && receivedAt - measurement.startedAt < 3000) {
-      const matched = !nextSnapshot.uncertain && result.emotion === measurement.report.target;
-      measurement.report = { ...measurement.report, count: measurement.report.count + 1, matched: measurement.report.matched + Number(matched), uncertain: measurement.report.uncertain + Number(nextSnapshot.uncertain), latencyMs: measurement.report.latencyMs ?? (matched ? receivedAt - measurement.startedAt : null) };
-    }
+    if (engineRef.current) practiceMeasurement.current?.observe(result, receivedAt, stale, engineRef.current.controller);
     engineRef.current?.updateEmotion(
       {
         emotion: result.emotion,
@@ -187,6 +204,7 @@ export function App() {
     setErrorMessage("");
     persistSettings({ controlMode: "camera" });
     const engine = ensureEngine("camera");
+    engine.controller.setFeatureGates(featureGates);
     if (await initializeAudio()) {
       audio.play("click");
     }
@@ -218,17 +236,18 @@ export function App() {
         maxAiFps: profile.maxAiFps,
         analyzeEveryNFrames: profile.analyzeEveryNFrames,
         analysisWidth: profile.analysisWidth,
+        emotionThresholds: thresholds,
       });
+      const devices = vision.getDevices().catch(() => []);
       await vision.waitForFirstResult();
       if (launchSequenceRef.current !== launchSequence) {
         await vision.stop();
         return;
       }
-      vision.updateOptions({ emotionThresholds: thresholds });
-      const availableCameras = await vision.getDevices();
-      if (launchSequenceRef.current !== launchSequence) return;
-      setCameras(availableCameras);
-      setCameraDeviceId(camera.deviceId);
+      void devices.then(list => {
+        if (launchSequenceRef.current === launchSequence && list.length) setCameras(list);
+      });
+      // 既定カメラの一時IDは保存しない / 仅保存用户明确选择的设备。
       startupSeconds.current = (performance.now() - startedAt) / 1000;
       setVisionSnapshot((current) => ({
         ...current,
@@ -237,13 +256,9 @@ export function App() {
         cameraHeight: camera.height,
         startupSeconds: startupSeconds.current,
       }));
-      persistSettings({
-        controlMode: "camera",
-        cameraDeviceId: camera.deviceId,
-      });
       setModelStatus(`AI準備 ${((performance.now() - startedAt) / 1000).toFixed(1)}秒・${camera.width}×${camera.height}`);
       setLoadingProgress(1);
-      practiceMeasurement.current = null;
+      practiceMeasurement.current = practice ? new Calibration() : null;
       setPracticeReport(null);
       if (!practice) {
         engine.start(performance.now() / 1000);
@@ -261,7 +276,7 @@ export function App() {
       setErrorMessage(message.detail);
       setScreen("error");
     }
-  }, [applyVisionEvent, audio, ensureEngine, initializeAudio, cameraDeviceId, profile, thresholds, persistSettings, stopVision]);
+  }, [applyVisionEvent, audio, ensureEngine, initializeAudio, cameraDeviceId, profile, thresholds, featureGates, persistSettings, stopVision]);
 
   const beginKeyboardMode = useCallback(async () => {
     const stopping = stopVision();
@@ -274,12 +289,19 @@ export function App() {
       audio.play("click");
     }
     if (sequence !== launchSequenceRef.current) return;
+    const paused = engineRef.current;
+    if (screen === "error" && paused?.state === GameState.Paused) {
+      paused.setMode("keyboard");
+      setScreen("game");
+      requestAnimationFrame(() => canvasRef.current?.focus());
+      return;
+    }
     const engine = ensureEngine("keyboard");
     engine.start(performance.now() / 1000);
     if (document.hidden) engine.togglePause(performance.now() / 1000);
     setScreen("game");
     requestAnimationFrame(() => canvasRef.current?.focus());
-  }, [audio, ensureEngine, initializeAudio, persistSettings, stopVision]);
+  }, [audio, ensureEngine, initializeAudio, persistSettings, stopVision, screen]);
 
   const returnToMenu = useCallback(async () => {
     audio.play("click");
@@ -341,7 +363,7 @@ export function App() {
     const stopping = stopVision();
     setMode("keyboard");
     engineRef.current?.setMode("keyboard", performance.now() / 1000);
-    persistSettings({ controlMode: "keyboard", cameraDeviceId: null });
+    persistSettings({ controlMode: "keyboard" });
     await stopping;
   }, [audio, persistSettings, stopVision]);
 
@@ -350,9 +372,14 @@ export function App() {
     await document.documentElement.requestFullscreen();
   }, [audio]);
 
-  const updateThresholds = useCallback((next: EmotionThresholds) => {
+  const updateThresholds = useCallback((next: EmotionThresholds, gates: FeatureGates, reset = false) => {
     setThresholds(next);
-    persistSettings({ emotionThresholds: next });
+    setFeatureGates(gates);
+    engineRef.current?.controller.setFeatureGates(gates);
+    persistSettings({ emotionThresholds: next, featureGates: gates });
+    if (reset) practiceMeasurement.current = new Calibration();
+    else practiceMeasurement.current?.clearReport();
+    setPracticeReport(null);
     visionRef.current?.updateOptions({ emotionThresholds: next });
     engineRef.current?.invalidateEmotion();
   }, [persistSettings]);
@@ -375,13 +402,10 @@ export function App() {
     const timer = setInterval(() => {
       if (mode === "camera" && performance.now() - lastVisionAt.current > DEFAULT_GAME_SETTINGS.recognition.sampleMaxAgeSeconds * 1000) {
         engineRef.current?.invalidateEmotion();
-        setVisionSnapshot((current) => current.uncertain && current.aiFps === 0 ? current : { ...current, uncertain: true, aiFps: 0, uncertaintyReason: "表情情報の更新を待っています" });
+        setVisionSnapshot((current) => current.uncertain && current.aiFps === 0 && !current.features ? current : { ...current, features: null, eligible: false, uncertain: true, aiFps: 0, uncertaintyReason: "表情情報の更新を待っています" });
       }
-      const measurement = practiceMeasurement.current;
-      if (measurement !== null && !measurement.report.finished) {
-        if (performance.now() - measurement.startedAt >= 3000) measurement.report = { ...measurement.report, finished: true };
-        setPracticeReport({ ...measurement.report });
-      }
+      const report = practiceMeasurement.current?.poll(performance.now());
+      if (report) setPracticeReport(report);
     }, 150);
     return () => clearInterval(timer);
   }, [mode, screen]);
@@ -392,9 +416,13 @@ export function App() {
         engineRef.current.togglePause(performance.now() / 1000);
       }
       visionRef.current?.setSuspended(document.hidden);
+      if (document.hidden && practiceMeasurement.current) {
+        practiceMeasurement.current = new Calibration();
+        setPracticeReport(null);
+      }
       engineRef.current?.invalidateEmotion();
       lastVisionAt.current = Number.NEGATIVE_INFINITY;
-      setVisionSnapshot((current) => ({ ...current, uncertain: true, aiFps: 0,
+      setVisionSnapshot((current) => ({ ...current, features: null, eligible: false, uncertain: true, aiFps: 0,
         uncertaintyReason: document.hidden ? "バックグラウンド中・AIを一時停止" : "新しい表情の取得を待っています" }));
     };
     document.addEventListener("visibilitychange", syncVisibility);
@@ -423,9 +451,18 @@ export function App() {
     let lastRendered = 0;
     let measuredFrames = 0;
     let measuredAt = previous;
+    let lastDrawnState: GameState | undefined;
     const frame = (timestampMs: number) => {
       const now = timestampMs / 1000;
-      const targetFps = engineRef.current?.state === GameState.Playing ? profile.targetFps : Math.min(profile.targetFps, 15);
+      const engine = engineRef.current;
+      if (engine && engine.state !== GameState.Playing && engine.state === lastDrawnState && !renderer.needsRedraw) {
+        previous = now;
+        measuredFrames = 0;
+        measuredAt = now;
+        frameRequest = requestAnimationFrame(frame);
+        return;
+      }
+      const targetFps = profile.targetFps;
       const interval = 1000 / targetFps;
       if (timestampMs - lastRendered < interval - 0.5) {
         frameRequest = requestAnimationFrame(frame);
@@ -434,13 +471,14 @@ export function App() {
       lastRendered = timestampMs - Math.max(0, timestampMs - lastRendered) % interval;
       const delta = Math.max(0, now - previous);
       previous = now;
-      const engine = engineRef.current;
       if (engine !== null) {
         engine.update(delta, now);
         renderer.draw(engine.getSnapshot(now), now);
+        lastDrawnState = engine.state;
+        if (engine.state !== GameState.Playing && fpsRef.current) fpsRef.current.textContent = "ゲーム 停止中";
         engine.drainEvents();
         measuredFrames += 1;
-        if (now - measuredAt >= 0.5) {
+        if (engine.state === GameState.Playing && now - measuredAt >= 0.5) {
           if (fpsRef.current) fpsRef.current.textContent = `ゲーム ${(measuredFrames / (now - measuredAt)).toFixed(1)} FPS`;
           measuredFrames = 0;
           measuredAt = now;
@@ -524,7 +562,7 @@ export function App() {
   const fullscreenAvailable = typeof document.documentElement.requestFullscreen === "function";
 
   return (
-    <main className="app-shell">
+    <main className="app-shell" data-screen={screen}>
       {screen === "menu" && (
         <StartMenu
           volume={volume}
@@ -574,12 +612,17 @@ export function App() {
         </nav>
       )}
 
-      {screen === "practice" && <CalibrationPanel thresholds={thresholds} report={practiceReport} onThresholds={updateThresholds} onMeasure={(target: PracticeEmotion) => {
-        const report = { target, count: 0, matched: 0, uncertain: 0, latencyMs: null, finished: false };
-        practiceMeasurement.current = { startedAt: performance.now(), report };
+      {screen === "practice" && <CalibrationPanel thresholds={thresholds} gates={featureGates} snapshot={visionSnapshot} report={practiceReport} onThresholds={updateThresholds} onMeasure={(target: PracticeEmotion) => {
         visionRef.current?.reset();
-        setPracticeReport(report);
-      }} onPlay={() => { engineRef.current?.start(performance.now() / 1000); setScreen("game"); requestAnimationFrame(() => canvasRef.current?.focus()); }} />}
+        setPracticeReport(practiceMeasurement.current?.start(target, performance.now()) ?? null);
+      }} onPlay={() => {
+        practiceMeasurement.current = null;
+        setPracticeReport(null);
+        visionRef.current?.reset();
+        engineRef.current?.start(performance.now() / 1000);
+        setScreen("game");
+        requestAnimationFrame(() => canvasRef.current?.focus());
+      }} />}
 
       {screen === "loading" && (
         <div className="modal-backdrop">
@@ -657,7 +700,7 @@ function cameraErrorMessage(error: unknown): { title: string; detail: string } {
     case "OverconstrainedError":
       return {
         title: "指定したカメラ設定を使用できません",
-        detail: "ブラウザが利用可能な解像度で再試行してください。キーボード操作はそのまま使用できます。",
+        detail: "メニューでカメラ一覧を更新し、使用するカメラを選び直してください。",
       };
     default:
       return {

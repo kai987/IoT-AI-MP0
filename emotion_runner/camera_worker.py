@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from collections import deque
 import logging
 import multiprocessing as mp
 import queue
@@ -48,6 +49,7 @@ class CameraSnapshot:
     camera_index: int | None = None
     resolution: tuple[int, int] | None = None
     error: str | None = None
+    analyzed_at: float | None = None
 
 
 def _queue_latest(
@@ -168,7 +170,7 @@ def _camera_process(
             )
 
         model_started = time.perf_counter()
-        app = EmotionRecognitionApp()
+        app = EmotionRecognitionApp(analyze_every=settings.ANALYZE_EVERY_N_FRAMES)
         logger.info(
             "Camera AI models initialized in %.3fs",
             time.perf_counter() - model_started,
@@ -188,6 +190,8 @@ def _camera_process(
             time.perf_counter() - camera_started,
         )
         last_heartbeat = 0.0
+        captures: deque[tuple[int, float]] = deque(maxlen=max(1, settings.ANALYZE_EVERY_N_FRAMES))
+        analyses: deque[float] = deque()
 
         while not stop_event.is_set():
             started = time.perf_counter()
@@ -232,6 +236,8 @@ def _camera_process(
                         "カメラを使用中のアプリを閉じて、ゲームを再起動してください。"
                     )
                 width, height = configure_capture(capture)
+                captures.clear()
+                analyses.clear()
                 logger.info(
                     "Camera reconnected: index=%s attempts=%s resolution=%sx%s",
                     active_index,
@@ -248,6 +254,7 @@ def _camera_process(
             if stop_event.is_set():
                 return
 
+            captures.append((frame_number, time.monotonic()))
             frame = cv2.flip(frame, 1)
             annotated = app.process_frame(
                 frame,
@@ -266,12 +273,22 @@ def _camera_process(
 
             tracks = app.visible_tracks
             primary = max(tracks, key=lambda item: box_size(item.box), default=None)
+            # 再利用した判定に新しい時刻を付けない / 跳帧复用的结果保留原始采集时间。
+            analyzed_at = None
+            if primary is not None:
+                analyzed_at = next((t for i, t in captures if i == primary.last_analyzed_frame), None)
+            if any(track.last_analyzed_frame == frame_number - 1 for track in tracks):
+                analyses.append(time.monotonic())
+            cutoff = time.monotonic() - 1
+            while analyses and analyses[0] < cutoff:
+                analyses.popleft()
+            ai_fps = (len(analyses) - 1) / max(1e-6, analyses[-1] - analyses[0]) if len(analyses) > 1 else 0.0
             emotion: str | None = None
             candidate: str | None = None
             confidence = 0.0
             features = None
             uncertain = True
-            if primary is not None:
+            if primary is not None and analyzed_at is not None:
                 if primary.facial_features is not None:
                     values = primary.facial_features
                     features = FeatureSnapshot(
@@ -296,7 +313,7 @@ def _camera_process(
                     "Camera heartbeat: frame=%s ai_fps=%.1f faces=%s "
                     "emotion=%s candidate=%s confidence=%.3f",
                     frame_number,
-                    smoothed_fps,
+                    ai_fps,
                     len(tracks),
                     emotion or "unknown",
                     candidate or emotion or "none",
@@ -324,7 +341,8 @@ def _camera_process(
                     uncertain=uncertain,
                     features=features,
                     face_count=len(tracks),
-                    ai_fps=smoothed_fps,
+                    ai_fps=ai_fps,
+                    analyzed_at=analyzed_at,
                     camera_index=active_index,
                     resolution=(width, height),
                 ),

@@ -53,6 +53,11 @@ describe("HighScoreStorage", () => {
 });
 
 describe("SettingsStorage", () => {
+  it("keeps personal feature gates and rejects invalid stored values", () => {
+    const settings = new SettingsStorage(new MemoryStorage());
+    settings.patch({ featureGates: { smile: -1, browFurrow: 0.48, jawOpen: 2 } });
+    expect(settings.load().featureGates).toEqual({ ...DEFAULT_USER_SETTINGS.featureGates, browFurrow: 0.48 });
+  });
   it("migrates old settings and validates newly added preferences", () => {
     const storage = new MemoryStorage();
     storage.values.set("emotion-runner.web.settings", JSON.stringify({ version: 1, masterVolume: 0.7, muted: false, cameraDeviceId: null, controlMode: "camera", performanceProfile: "invalid", emotionThresholds: { happiness: 2, anger: "broken" } }));

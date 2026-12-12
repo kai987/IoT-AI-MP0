@@ -32,6 +32,7 @@ export type VisionStatus =
   | "loading-models"
   | "running"
   | "suspended"
+  | "reconnecting"
   | "stopping"
   | "stopped"
   | "error";
@@ -123,6 +124,7 @@ export interface CameraStartOptions {
 }
 
 export interface VisionStartOptions extends CameraStartOptions {
+  readonly emotionThresholds?: Partial<Record<EmotionLabel, number>>;
   readonly initialAiFps?: number;
   readonly maxAiFps?: number;
   readonly analyzeEveryNFrames?: number;

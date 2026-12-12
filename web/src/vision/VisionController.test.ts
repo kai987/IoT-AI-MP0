@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { CameraController } from "./CameraController";
+import { PERFORMANCE_PROFILES, VISION_HEALTH } from "../RuntimeSettings";
 import {
   AdaptiveFrameRate,
   captureVideoFrame,
@@ -66,7 +67,7 @@ class FakeWorker {
 function fakeCamera(video: HTMLVideoElement) {
   let active = false;
   const info: CameraInfo = {
-    stream: {} as MediaStream,
+    stream: { getVideoTracks: () => [] } as unknown as MediaStream,
     deviceId: "built-in",
     label: "Built-in Camera",
     width: 1280,
@@ -150,6 +151,69 @@ describe("camera frame capture fallback", () => {
 });
 
 describe("VisionController lifecycle", () => {
+  for (const profile of Object.values(PERFORMANCE_PROFILES)) {
+    it(`uses the ${profile.label} budget on a 30 Hz camera without double skipping`, async () => {
+      const { video, callbacks } = controlledVideo();
+      const worker = new FakeWorker();
+      let now = 0;
+      const rates: number[] = [];
+      const controller = new VisionController({
+        camera: fakeCamera(video) as unknown as CameraController, createWorker: () => worker,
+        createBitmap: () => Promise.resolve({ close: vi.fn() } as unknown as ImageBitmap), now: () => now, baseUrl: "/",
+      });
+      controller.subscribe(event => { if (event.type === "result") rates.push(event.result.aiFps); });
+      await controller.start({ video, ...profile, initialAiFps: profile.aiFps, emotionThresholds: { anger: 0.55 } });
+      expect(worker.messages.map(m => m.type)).toEqual(["INIT", "UPDATE_OPTIONS"]);
+      for (let i = 1; i <= 1800; i++) {
+        now = i * 1000 / 30;
+        callbacks.at(-1)?.(now, {} as VideoFrameCallbackMetadata);
+        await Promise.resolve();
+        const frame = worker.messages.at(-1);
+        if (frame?.type === "FRAME" && frame.timestampMs === now) {
+          now += 10;
+          worker.emit({ type: "RESULT", provider: "wasm", result: {
+            ...emptyVisionResult(frame.frameId, frame.timestampMs), inferenceMs: 10, aiFps: 100,
+          } });
+        }
+      }
+      expect(rates[0]).toBe(0);
+      expect(Math.abs(rates.length / 60 - profile.maxAiFps)).toBeLessThan(0.1);
+      await controller.stop();
+    });
+  }
+
+  it("retries the same camera once on a silent stream, then offers fallback", async () => {
+    vi.useFakeTimers();
+    try {
+      const { video, callbacks } = controlledVideo();
+      const camera = fakeCamera(video);
+      const track = new EventTarget();
+      camera.start.mockResolvedValue({ deviceId: "built-in", stream: { getVideoTracks: () => [track] } });
+      const worker = new FakeWorker();
+      const controller = new VisionController({ camera: camera as unknown as CameraController, createWorker: () => worker, baseUrl: "/",
+        createBitmap: () => Promise.resolve({ close: vi.fn() } as unknown as ImageBitmap) });
+      const listener = vi.fn();
+      controller.subscribe(listener);
+      await controller.start({ video });
+      callbacks.at(-1)?.(100, {} as VideoFrameCallbackMetadata);
+      await vi.advanceTimersByTimeAsync(VISION_HEALTH.cameraStallMs + 50);
+      expect(camera.start).toHaveBeenCalledOnce();
+      worker.emit({ type: "RESULT", provider: "wasm", result: emptyVisionResult(0, 100) });
+      controller.setSuspended(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(camera.start).toHaveBeenCalledOnce();
+      controller.setSuspended(false);
+      await vi.advanceTimersByTimeAsync(VISION_HEALTH.cameraStallMs);
+      expect(camera.start).toHaveBeenLastCalledWith(expect.objectContaining({ deviceId: "built-in" }));
+      expect(listener).toHaveBeenCalledWith(expect.objectContaining({ status: "reconnecting" }));
+      await vi.advanceTimersByTimeAsync(VISION_HEALTH.cameraStallMs);
+      expect(listener).toHaveBeenCalledWith(expect.objectContaining({ type: "error", recoverable: false }));
+      expect(camera.start).toHaveBeenCalledTimes(2);
+      expect(worker.terminate).toHaveBeenCalledOnce();
+      await controller.stop();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("suspends new captures, ignores old results and resumes with fresh latency statistics", async () => {
     const { video, callbacks, cancel } = controlledVideo();
     const worker = new FakeWorker();

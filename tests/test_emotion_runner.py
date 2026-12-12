@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import unittest
 
@@ -23,7 +23,7 @@ from emotion_runner.camera_worker import (
     NoCameraProvider,
 )
 from emotion_runner.entities import Coin, Obstacle
-from emotion_runner.game import EmotionRunnerGame
+from emotion_runner.game import EmotionRunnerGame, GameState
 from emotion_runner.player import Player
 from emotion_runner import settings
 
@@ -263,6 +263,43 @@ class GameActionQueueTests(unittest.TestCase):
             uncertain=False,
             features=FeatureSnapshot(0.3, 0.3, 0.3, 0.3, 0.3, 0.3),
         )
+
+    def test_fixed_step_parity(self) -> None:
+        reference = None
+        for fps in (12, 15, 30, 60, 120):
+            game = self.make_game()
+            game.next_coin_at = 999
+            for _ in range(10 * fps):
+                game._advance_simulation(1 / fps)
+            self.assertAlmostEqual(game.elapsed, 10.0)
+            if reference is None:
+                reference = (game.score, game.distance)
+            self.assertEqual((game.score, game.distance), reference)
+            game._advance_simulation(5)
+            self.assertAlmostEqual(game.elapsed, 10.25)
+
+    def test_pause_preserves_shield_and_cooldown(self) -> None:
+        game = self.make_game()
+        game.player.activate_shield(0)
+        game.controller.request_keyboard(GameAction.SHIELD, 0)
+        game._advance_simulation(0.25)
+        game.state = GameState.PAUSED
+        game._advance_simulation(30)
+        self.assertTrue(game.player.has_shield(game.elapsed))
+        self.assertAlmostEqual(game.controller.cooldown_remaining(GameAction.SHIELD, game.elapsed), 4.75)
+
+    def test_expired_capture_cannot_repeat_a_jump(self) -> None:
+        game = self.make_game()
+        when = game._resume_at + 1
+        game.camera.latest = lambda: replace(self.snapshot("happiness"), analyzed_at=when)
+        game._read_camera(when)
+        game._advance_simulation(0.1)
+        self.assertFalse(game.player.on_ground)
+        game._read_camera(when + 1)
+        for _ in range(5):
+            game._advance_simulation(0.25)
+        self.assertTrue(game.player.on_ground)
+        self.assertIsNone(game.controller.held_action)
 
     def test_leaving_happiness_midair_allows_exactly_one_jump(self) -> None:
         game = self.make_game()

@@ -242,6 +242,10 @@ button:disabled {
 .calibration-row input { width: 100%; accent-color: var(--cyan); }
 .calibration-row button { font-size: 0.8rem; }
 .practice-report { padding: 14px; border-radius: 10px; background: #152840; }
+.practice-report p { margin: 4px 0; }
+.practice-features { display: flex; gap: 8px 18px; flex-wrap: wrap; color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.practice-features b { color: var(--cyan); }
+.apply-calibration { padding: 9px 12px; color: var(--cyan); background: #07131f; border-radius: 8px; border: 1px solid var(--cyan); cursor: pointer; }
 @media (max-width: 760px) {
   .calibration-panel { position: relative; top: auto; left: auto; width: 100%; max-height: none; margin-top: 16px; }
   .calibration-row { grid-template-columns: 85px 1fr; }
@@ -770,6 +774,47 @@ button:disabled {
   .touch-controls {
     display: grid;
   }
+}
+
+.app-shell[data-screen="practice"] {
+  grid-template-columns: minmax(0, 700px) minmax(280px, 400px);
+  align-items: start;
+  justify-content: center;
+  gap: 20px;
+  padding-top: 68px;
+}
+[data-screen="practice"] .calibration-panel {
+  position: static;
+  grid-column: 1;
+  grid-row: 1;
+  width: 100%;
+  max-height: none;
+  margin: 0;
+  background: #0c182b;
+}
+[data-screen="practice"] .game-stage {
+  grid-column: 2;
+  aspect-ratio: auto;
+  border: 0;
+  border-radius: 10px;
+}
+[data-screen="practice"] .camera-panel {
+  position: static;
+  width: 100%;
+  max-height: none;
+}
+[data-screen="practice"] .vision-stats div,
+[data-screen="practice"] .vision-timings div { font-size: .78rem; min-height: 30px; }
+[data-screen="practice"] .game-canvas,
+[data-screen="practice"] .mode-indicator { display: none; }
+[data-screen="practice"] .calibration-row input { min-width: 0; }
+[data-screen="game"] { padding-top: 60px; }
+@media (max-width: 760px) {
+  .app-shell[data-screen="practice"] { grid-template-columns: minmax(0, 440px); gap: 12px; }
+  [data-screen="practice"] .game-stage { grid-column: 1; grid-row: 1; }
+  [data-screen="practice"] .calibration-panel { grid-row: 2; padding: 14px; }
+  [data-screen="practice"] .calibration-row { grid-template-columns: 80px 1fr 100px; gap: 6px; }
+  [data-screen="practice"] .calibration-row button { grid-column: 3; padding: 9px 3px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

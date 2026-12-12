@@ -21,7 +21,15 @@ export const ACTION_TO_EMOTION: Readonly<Record<GameAction, EmotionName>> = {
   [GameAction.Shield]: "sadness",
 };
 
+export const DEFAULT_FEATURE_GATES = {
+  smile: DEFAULT_GAME_SETTINGS.recognition.happinessSmileThreshold,
+  browFurrow: DEFAULT_GAME_SETTINGS.recognition.angerBrowFurrowThreshold,
+  jawOpen: DEFAULT_GAME_SETTINGS.recognition.surpriseJawOpenThreshold,
+};
+export type FeatureGates = Record<keyof typeof DEFAULT_FEATURE_GATES, number>;
+
 export class ActionController {
+  private gates: FeatureGates;
   private readonly settings: GameSettings;
   private readonly nextReady: Record<GameAction, number>;
 
@@ -34,6 +42,11 @@ export class ActionController {
 
   public constructor(settings: GameSettings = DEFAULT_GAME_SETTINGS) {
     this.settings = settings;
+    this.gates = {
+      smile: settings.recognition.happinessSmileThreshold,
+      browFurrow: settings.recognition.angerBrowFurrowThreshold,
+      jawOpen: settings.recognition.surpriseJawOpenThreshold,
+    };
     this.nextReady = this.emptyCooldowns();
   }
 
@@ -81,7 +94,7 @@ export class ActionController {
       return null;
     }
 
-    if (!this.featuresSupport(sample)) {
+    if (!this.canStart(sample)) {
       this.handleUncertain(now, `${sample.emotion}：口・眉特徴の確認待ち`);
       return null;
     }
@@ -162,6 +175,17 @@ export class ActionController {
     this.heldEmotionValue = null;
   }
 
+  public setFeatureGates(gates: FeatureGates): void {
+    this.gates = { ...gates };
+    this.invalidate();
+  }
+
+  // 練習でも新規発動の条件を使う / 练习与游戏共用首次触发条件。
+  public canStart(sample: EmotionSample): boolean {
+    return !sample.uncertain && sample.emotion !== null && EMOTION_TO_ACTION[sample.emotion] !== undefined &&
+      sample.confidence >= this.settings.recognition.actionConfidenceThreshold && this.featuresSupport(sample);
+  }
+
   private featuresSupport(sample: EmotionSample): boolean {
     if (sample.emotion === "sadness") {
       return true;
@@ -175,20 +199,19 @@ export class ActionController {
         return (
           features.mouthOpenRatio >=
             this.settings.recognition.surpriseMouthRatioThreshold ||
-          features.jawOpen >= this.settings.recognition.surpriseJawOpenThreshold ||
+          features.jawOpen >= this.gates.jawOpen ||
           features.eyeWide >= this.settings.recognition.surpriseEyeWideThreshold ||
           features.browRaise >= this.settings.recognition.surpriseBrowRaiseThreshold ||
           sample.confidence >= this.settings.recognition.strongClassifierConfidence
         );
       case "happiness":
         return (
-          features.smile >= this.settings.recognition.happinessSmileThreshold ||
+          features.smile >= this.gates.smile ||
           sample.confidence >= this.settings.recognition.strongClassifierConfidence
         );
       case "anger":
         return (
-          features.browFurrow >=
-            this.settings.recognition.angerBrowFurrowThreshold ||
+          features.browFurrow >= this.gates.browFurrow ||
           sample.confidence >= this.settings.recognition.strongClassifierConfidence
         );
       default:

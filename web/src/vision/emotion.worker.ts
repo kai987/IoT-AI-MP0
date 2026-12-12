@@ -96,12 +96,6 @@ function publishResult(
   result: VisionResult,
 ): void {
   post({ type: "RESULT", provider, result });
-  post({
-    type: "METRICS",
-    frameId: result.frameId,
-    inferenceMs: result.inferenceMs,
-    aiFps: result.aiFps,
-  });
 }
 
 function replaceSmoother(options: WorkerInferenceOptions): void {

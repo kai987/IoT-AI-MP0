@@ -13,6 +13,9 @@ from .app_paths import app_support_dir, high_score_path, resource_root
 WINDOW_WIDTH = 1280  # Pygameウィンドウの幅（ピクセル） / Pygame窗口宽度（像素）
 WINDOW_HEIGHT = 720  # Pygameウィンドウの高さ（ピクセル） / Pygame窗口高度（像素）
 TARGET_FPS = 120  # ゲームループの目標FPS / 游戏循环的目标帧率
+SIMULATION_STEP = 1.0 / 120  # 描画と独立した物理更新（秒） / 独立于渲染的物理步长（秒）
+MAX_CATCH_UP = 0.25  # 長い停止後の追いつき上限 / 卡顿后最多补算的秒数
+EXPRESSION_MAX_AGE = 0.5  # 表情の有効期限 / 表情输入的有效期（秒）
 ANALYZE_EVERY_N_FRAMES = 2  # 完全な表情分析を実行するフレーム間隔 / 执行完整表情分析的帧间隔
 WINDOW_TITLE = "Emotion Runner - Facial Expression Parkour"  # ウィンドウタイトル / 窗口标题
 

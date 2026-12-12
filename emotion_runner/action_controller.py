@@ -155,6 +155,11 @@ class ActionController:
         else:
             self.status_message = message
 
+    def invalidate(self) -> None:
+        self._clear_held_action()
+        self.uncertain_since = None
+        self.status_message = "新しい表情を待っています"
+
     def _clear_held_action(self) -> None:
         self.held_action = None
         self.held_emotion = None

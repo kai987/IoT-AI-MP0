@@ -34,7 +34,7 @@ test(`WebGPU binary ${failure} falls back to the independent WASM runtime`, asyn
 });
 }
 
-test("profile and per-emotion settings persist; practice stays out of gameplay", async ({ page }) => {
+test("profile and per-emotion settings persist; practice stays out of gameplay", async ({ page }, testInfo) => {
   await page.goto("./");
   await page.getByLabel("動作モード").selectOption("economy");
   await page.reload();
@@ -47,6 +47,14 @@ test("profile and per-emotion settings persist; practice stays out of gameplay",
   await page.locator("#threshold-happiness").fill("55");
   await page.getByRole("button", { name: "喜びを測定", exact: true }).click();
   await expect(page.locator(".practice-report")).toContainText("測定完了", { timeout: 5_000 });
+  await expect(page.locator(".practice-report")).toContainText("発動条件クリア");
+  await expect(page.locator(".practice-features")).toContainText("眉の収縮");
+  await page.screenshot({ path: testInfo.outputPath("practice-desktop.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator(".calibration-panel")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.screenshot({ path: testInfo.outputPath("practice-mobile.png"), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 720 });
   await page.getByRole("button", { name: "この設定でゲーム開始" }).click();
   await expect(page.getByTestId("game-canvas")).toHaveAttribute("data-game-state", "playing");
   await page.getByRole("button", { name: "メニュー", exact: true }).click();

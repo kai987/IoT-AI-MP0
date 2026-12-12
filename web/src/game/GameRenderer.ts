@@ -23,6 +23,7 @@ export class GameRenderer {
   private readonly resizeObserver: ResizeObserver | null;
   private disposed = false;
   private lastAccessibleStatus = "";
+  public needsRedraw = true;
 
   public constructor(
     canvas: HTMLCanvasElement,
@@ -51,6 +52,7 @@ export class GameRenderer {
       return;
     }
     const context = this.context;
+    this.needsRedraw = false;
     const { width, height } = this.settings.window;
     this.canvas.dataset.gameState = snapshot.state;
     this.canvas.dataset.playerY = snapshot.player.y.toFixed(2);
@@ -127,6 +129,7 @@ export class GameRenderer {
     if (this.canvas.width !== targetWidth || this.canvas.height !== targetHeight) {
       this.canvas.width = targetWidth;
       this.canvas.height = targetHeight;
+      this.needsRedraw = true;
     }
   }
 

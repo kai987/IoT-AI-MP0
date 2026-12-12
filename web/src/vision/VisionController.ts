@@ -1,4 +1,5 @@
 import { CameraController } from "./CameraController";
+import { FrameRateMeter, FrameSchedule } from "./FrameTiming";
 import { LatencyTracker } from "./LatencyTracker";
 import { VISION_HEALTH } from "../RuntimeSettings";
 import {
@@ -219,17 +220,22 @@ export class VisionController {
   private pendingCapture: { frameId: number; epoch: number; startedAt: number; captureMs: number; timeoutRemainingMs: number; deadlineAt: number | null } | null = null;
   private generation = 0;
   private nextFrameId = 0;
-  private lastSubmittedAt = Number.NEGATIVE_INFINITY;
-  private lastResultAt: number | null = null;
-  private smoothedActualFps = 0;
+  private readonly schedule = new FrameSchedule();
+  private readonly inferenceRate = new FrameRateMeter();
+  private readonly cameraRate = new FrameRateMeter();
+  private captureOptions: VisionStartOptions | null = null;
+  private track: MediaStreamTrack | null = null;
+  private reconnecting = false;
+  private retried = false;
+  private warmupStarted = 0;
+  private streamTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastVideoTime = -1;
+  public startup = { cameraMs: 0, modelsMs: 0, warmupMs: 0 };
   private videoFrameCallbackId: number | null = null;
   private timerId: ReturnType<typeof setTimeout> | null = null;
   private stopPromise: Promise<void> | null = null;
   private frameTimeout: ReturnType<typeof setTimeout> | null = null;
   private consecutiveErrors = 0;
-  private analyzeEvery = 1;
-  private captureFrameCount = 0;
-  private lastCameraFrameAt = 0;
   private cameraFps = 0;
   private analysisWidth = 640;
   private firstResult: Deferred<void> | null = null;
@@ -271,25 +277,19 @@ export class VisionController {
     const generation = ++this.generation;
     this.emitStatus("requesting-camera", "カメラの許可を確認しています…");
     this.video = options.video;
-    this.adaptiveFrameRate.reset(options.initialAiFps, options.maxAiFps);
-    this.analyzeEvery = Math.max(1, Math.trunc(options.analyzeEveryNFrames ?? 1));
-    this.captureFrameCount = 0;
-    this.lastCameraFrameAt = 0;
-    this.cameraFps = 0;
+    const nominalRate = (options.frameRate ?? 30) / Math.max(1, options.analyzeEveryNFrames ?? 1);
+    this.adaptiveFrameRate.reset(options.initialAiFps, Math.min(nominalRate, options.maxAiFps ?? MAX_AI_FPS));
+    this.resetTiming();
+    this.retried = false;
     this.consecutiveErrors = 0;
     this.analysisWidth = Math.max(224, options.analysisWidth ?? 640);
     this.hasCompletedFrame = false;
     this.nextFrameId = 0;
-    this.lastSubmittedAt = Number.NEGATIVE_INFINITY;
-    this.lastResultAt = null;
-    this.smoothedActualFps = 0;
-    this.latencyTracker.reset();
+    const started = this.activeNow();
+    const startup = { cameraMs: 0, modelsMs: 0, warmupMs: 0 };
+    this.startup = startup;
 
     try {
-      const cameraInfo = await this.camera.start(options);
-      if (generation !== this.generation) {
-        throw new Error("Camera start was superseded");
-      }
       const worker = this.createWorker();
       this.worker = worker;
       worker.addEventListener("message", (event) => {
@@ -306,18 +306,31 @@ export class VisionController {
         assets: createVisionAssetUrls(this.baseUrl),
       });
       this.emitStatus("loading-models", "AIモデルを読み込んでいます…");
-      await this.withTimeout(ready.promise, VISION_HEALTH.initializationTimeoutMs, "AIモデルの読み込みがタイムアウトしました。");
+      // 許可待ちとモデル準備を並行化 / 摄像头授权与模型准备并行。
+      const [cameraInfo] = await Promise.all([
+        this.camera.start(options).then(info => {
+          startup.cameraMs = this.activeNow() - started;
+          return info;
+        }),
+        this.withTimeout(ready.promise, VISION_HEALTH.initializationTimeoutMs, "AIモデルの読み込みがタイムアウトしました。")
+          .then(() => { startup.modelsMs = this.activeNow() - started; }),
+      ]);
       if (generation !== this.generation) {
         throw new Error("Vision start was superseded");
       }
       this.readyDeferred = null;
+      if (options.emotionThresholds) {
+        worker.postMessage({ type: "UPDATE_OPTIONS", options: { emotionThresholds: options.emotionThresholds } });
+      }
+      this.captureOptions = { ...options, deviceId: cameraInfo.deviceId || options.deviceId };
+      this.watchStream(cameraInfo);
       this.running = true;
+      this.warmupStarted = this.activeNow();
       this.emitStatus("loading-models", "初回推論を準備しています…");
-      this.scheduleNextFrame();
+      this.restartCapture();
       return cameraInfo;
     } catch (error) {
-      await this.stop();
-      this.emitError(errorMessage(error), false);
+      if (generation === this.generation) await this.stop();
       throw error;
     }
   }
@@ -326,17 +339,21 @@ export class VisionController {
     this.invalidateHistory();
   }
 
+  private resetTiming(): void {
+    this.schedule.reset();
+    this.inferenceRate.reset();
+    this.cameraRate.reset();
+    this.latencyTracker.reset();
+    this.lastVideoTime = -1;
+    this.cameraFps = 0;
+  }
+
   private invalidateHistory(options?: WorkerInferenceOptions): void {
     this.inferenceEpoch += 1;
     this.cancelFrameLoop();
     this.worker?.postMessage(options === undefined ? { type: "RESET" } : { type: "UPDATE_OPTIONS", options });
-    this.lastResultAt = null;
-    this.smoothedActualFps = 0;
-    this.latencyTracker.reset();
-    this.lastSubmittedAt = Number.NEGATIVE_INFINITY;
-    this.lastCameraFrameAt = 0;
-    this.cameraFps = 0;
-    if (this.running && !this.suspended) this.scheduleNextFrame();
+    this.resetTiming();
+    this.restartCapture();
   }
 
   /** 背景では新規撮影・推論を止める / 后台暂停新帧采集与推理，保留已加载模型和摄像头连接。 */
@@ -393,6 +410,9 @@ export class VisionController {
       this.emitStatus("stopping", "カメラとAIを停止しています…");
     }
     this.running = false;
+    this.reconnecting = false;
+    this.captureOptions = null;
+    this.unwatchStream();
     this.generation += 1;
     this.cancelFrameLoop();
     this.clearFrameTimeout();
@@ -424,8 +444,7 @@ export class VisionController {
       }
     }
     this.provider = null;
-    this.lastResultAt = null;
-    this.smoothedActualFps = 0;
+    this.resetTiming();
     if (hadResources) {
       this.emitStatus("stopped", "カメラを停止しました");
     }
@@ -463,24 +482,18 @@ export class VisionController {
         this.clearFrameTimeout();
         if (this.suspended || pending?.epoch !== this.inferenceEpoch) break;
         this.consecutiveErrors = 0;
-        this.hasCompletedFrame = true;
+        if (!this.hasCompletedFrame) {
+          this.startup.warmupMs = this.activeNow() - this.warmupStarted;
+          this.hasCompletedFrame = true;
+          this.armStreamTimer();
+        }
+        this.retried = false;
         this.firstResult?.resolve();
         const completedAt = this.now();
         const latencyMs = Math.max(0, completedAt - response.result.timestampMs);
         const latency = this.latencyTracker.observe(latencyMs);
         // 転送・撮影も予算に含める / 自适应预算纳入采集及传输耗时，不仅计算模型内部耗时。
         this.adaptiveFrameRate.observe(Math.max(response.result.inferenceMs, completedAt - pending.startedAt));
-        if (this.lastResultAt !== null) {
-          const elapsed = completedAt - this.lastResultAt;
-          if (elapsed > 0) {
-            const instantFps = 1000 / elapsed;
-            this.smoothedActualFps =
-              this.smoothedActualFps <= 0
-                ? instantFps
-                : 0.15 * instantFps + 0.85 * this.smoothedActualFps;
-          }
-        }
-        this.lastResultAt = completedAt;
         this.emit({
           type: "result",
           provider: response.provider,
@@ -490,7 +503,7 @@ export class VisionController {
             captureMs: pending.captureMs,
             latencyP50Ms: latency.p50Ms,
             latencyP95Ms: latency.p95Ms,
-            aiFps: this.smoothedActualFps || response.result.aiFps,
+            aiFps: this.inferenceRate.observe(completedAt),
             cameraFps: this.cameraFps,
             analysisWidth: response.result.cameraWidth,
             analysisHeight: response.result.cameraHeight,
@@ -539,6 +552,82 @@ export class VisionController {
     this.readyDeferred?.reject(new Error(message));
   }
 
+  private watchStream(info: CameraInfo): void {
+    this.track = info.stream.getVideoTracks()[0] ?? null;
+    this.track?.addEventListener("ended", this.onDisconnect);
+  }
+
+  private unwatchStream(): void {
+    this.track?.removeEventListener("ended", this.onDisconnect);
+    this.track = null;
+    this.clearStreamTimer();
+  }
+
+  private clearStreamTimer(): void {
+    if (this.streamTimer !== null) clearTimeout(this.streamTimer);
+    this.streamTimer = null;
+  }
+
+  private armStreamTimer(): void {
+    this.clearStreamTimer();
+    // 初回推論には専用タイムアウトがある / 首次推理使用独立的预热超时。
+    if (this.track && this.hasCompletedFrame) {
+      this.streamTimer = setTimeout(this.onDisconnect, VISION_HEALTH.cameraStallMs);
+    }
+  }
+
+  private restartCapture(): void {
+    this.clearStreamTimer();
+    if (!this.running || this.suspended || this.reconnecting) return;
+    if (this.track?.readyState === "ended") {
+      this.onDisconnect();
+      return;
+    }
+    this.armStreamTimer();
+    this.scheduleNextFrame();
+  }
+
+  private onFrame(now: number): void {
+    if (this.track?.muted) return;
+    this.armStreamTimer();
+    this.cameraFps = this.cameraRate.observe(now);
+    void this.maybeSubmitFrame(now);
+  }
+
+  // 同じカメラだけ再接続し、モデルは維持 / 仅尝试重连原设备，复用已加载模型。
+  private readonly onDisconnect = (): void => {
+    if (!this.running || this.reconnecting || this.suspended) return;
+    this.reconnecting = true;
+    this.unwatchStream();
+    this.reset();
+    this.camera.stop();
+    this.emitStatus("reconnecting", "カメラに再接続しています…");
+    const options = this.captureOptions;
+    if (!options?.deviceId || this.retried) {
+      this.cameraUnavailable();
+      return;
+    }
+    this.retried = true;
+    void this.reconnect(options, this.generation);
+  };
+
+  private async reconnect(options: VisionStartOptions, generation: number): Promise<void> {
+    try {
+      const info = await this.withTimeout(this.camera.start(options), VISION_HEALTH.reconnectTimeoutMs, "再接続タイムアウト");
+      if (generation !== this.generation) return;
+      this.watchStream(info);
+      this.reconnecting = false;
+      this.restartCapture();
+    } catch {
+      if (generation === this.generation) this.cameraUnavailable();
+    }
+  }
+
+  private cameraUnavailable(): void {
+    this.emitError("カメラの接続が切れました。メニューでカメラを選び直してください。", false);
+    void this.stop();
+  }
+
   private scheduleNextFrame(): void {
     const video = this.video;
     if (!this.running || this.suspended || video === null) {
@@ -549,17 +638,9 @@ export class VisionController {
     if (typeof video.requestVideoFrameCallback === "function") {
       this.videoFrameCallbackId = video.requestVideoFrameCallback((now) => {
         if (!this.running || this.suspended || epoch !== this.inferenceEpoch || generation !== this.generation) return;
-        if (this.lastCameraFrameAt > 0 && now > this.lastCameraFrameAt) {
-          const fps = 1000 / (now - this.lastCameraFrameAt);
-          this.cameraFps = this.cameraFps > 0 ? this.cameraFps * 0.8 + fps * 0.2 : fps;
-        }
-        this.lastCameraFrameAt = now;
         this.videoFrameCallbackId = null;
         this.scheduleNextFrame();
-        this.captureFrameCount += 1;
-        if (this.captureFrameCount % this.analyzeEvery === 0) {
-          void this.maybeSubmitFrame(now);
-        }
+        this.onFrame(now);
       });
       return;
     }
@@ -568,7 +649,10 @@ export class VisionController {
       if (!this.running || this.suspended || epoch !== this.inferenceEpoch || generation !== this.generation) return;
       this.timerId = null;
       this.scheduleNextFrame();
-      void this.maybeSubmitFrame(this.now());
+      if (video.currentTime !== this.lastVideoTime) {
+        this.lastVideoTime = video.currentTime;
+        this.onFrame(this.now());
+      }
     }, pollInterval);
   }
 
@@ -592,7 +676,7 @@ export class VisionController {
       video === null ||
       worker === null ||
       video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
-      timestampMs - this.lastSubmittedAt < this.adaptiveFrameRate.intervalMs
+      !this.schedule.ready(timestampMs)
     ) {
       return;
     }
@@ -625,7 +709,7 @@ export class VisionController {
         return;
       }
       if (this.pendingCapture !== null) this.pendingCapture.captureMs = Math.max(0, this.now() - this.pendingCapture.startedAt);
-      this.lastSubmittedAt = timestampMs;
+      this.schedule.submitted(timestampMs, this.adaptiveFrameRate.intervalMs);
       if (capturedFrameIsBitmap(frame)) {
         worker.postMessage(
           { type: "FRAME", frameId, timestampMs, bitmap: frame },

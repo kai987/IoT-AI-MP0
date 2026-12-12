@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from enum import Enum
 import json
 import math
@@ -71,6 +72,11 @@ class EmotionRunnerGame:
             (settings.WINDOW_WIDTH, settings.WINDOW_HEIGHT)
         )
         self.clock = pygame.time.Clock()
+        self._accumulator = 0.0
+        self._preview_frame = None
+        self._preview_surface = None
+        self._resume_at = 0.0
+        self._camera_interrupted = False
         self.audio = AudioManager()
         self.camera = camera
         self.random = random.Random(seed)
@@ -107,6 +113,8 @@ class EmotionRunnerGame:
         self.audio.play_music("menu")
 
     def start_new_game(self) -> None:
+        self._accumulator = 0.0
+        self._resume_at = time.monotonic()
         self.player.reset()
         self.controller.reset()
         self.obstacles.clear()
@@ -120,9 +128,7 @@ class EmotionRunnerGame:
         self.next_obstacle_at = 1.2
         self.next_coin_at = 1.7
         self.last_action_text = "スタート！"
-        self.last_action_until = (
-            time.perf_counter() + settings.ACTION_TIP_START_DURATION
-        )
+        self.last_action_until = settings.ACTION_TIP_START_DURATION
         self.state = GameState.PLAYING
         self.audio.set_paused(False)
         self.audio.play_music("game")
@@ -131,18 +137,49 @@ class EmotionRunnerGame:
     def run(self, max_frames: int | None = None) -> None:
         frame_count = 0
         while self.running:
-            delta_time = min(0.05, self.clock.tick(settings.TARGET_FPS) / 1000.0)
-            now = time.perf_counter()
-            self.snapshot = self.camera.latest()
-            self._handle_events(now)
-            if self.state == GameState.PLAYING:
-                self._update(delta_time, now)
-            self._draw(now)
+            delta_time = self.clock.tick(settings.TARGET_FPS) / 1000.0
+            was_playing = self.state == GameState.PLAYING
+            self._handle_events(self.elapsed)
+            self._read_camera(time.monotonic())
+            if was_playing:
+                self._advance_simulation(delta_time)
+            self._draw(self.elapsed)
             pygame.display.flip()
 
             frame_count += 1
             if max_frames is not None and frame_count >= max_frames:
                 self.running = False
+
+    def _read_camera(self, wall_time: float) -> None:
+        self.snapshot = self.camera.latest()
+        captured = self.snapshot.analyzed_at
+        stale = captured is not None and (
+            captured < self._resume_at or wall_time - captured > settings.EXPRESSION_MAX_AGE
+        )
+        if stale or self.snapshot.status != "running":
+            self.controller.invalidate()
+            if stale:
+                self.snapshot = replace(
+                    self.snapshot, emotion=None, candidate=None, confidence=0.0,
+                    features=None, uncertain=True, ai_fps=0.0,
+                )
+        interrupted = self.snapshot.status in ("reconnecting", "error")
+        if interrupted and not self._camera_interrupted and self.state == GameState.PLAYING:
+            self.state = GameState.PAUSED
+            self.audio.set_paused(True)
+        self._camera_interrupted = interrupted
+
+    def _advance_simulation(self, delta_time: float) -> None:
+        if self.state != GameState.PLAYING:
+            return
+        # 全タイマーは経過時間で進める / 技能与移动、计分共用模拟时间。
+        step = settings.SIMULATION_STEP
+        if not 0 < step <= settings.MAX_CATCH_UP or not math.isfinite(settings.MAX_CATCH_UP):
+            raise ValueError("Invalid simulation step or catch-up limit")
+        self._accumulator += min(settings.MAX_CATCH_UP, max(0.0, delta_time))
+        while self._accumulator + 1e-12 >= step and self.state == GameState.PLAYING:
+            self._accumulator = max(0.0, self._accumulator - step)
+            self._update(step, self.elapsed + step)
 
     def _handle_events(self, now: float) -> None:
         for event in pygame.event.get():
@@ -203,6 +240,8 @@ class EmotionRunnerGame:
                     self.state = GameState.PAUSED
                     self.audio.set_paused(True)
                 elif self.state == GameState.PAUSED:
+                    self._resume_at = time.monotonic()
+                    self.controller.invalidate()
                     self.state = GameState.PLAYING
                     self.audio.set_paused(False)
             elif self.state == GameState.PLAYING:
@@ -513,10 +552,10 @@ class EmotionRunnerGame:
 
         if self.snapshot.status == "running" and self.snapshot.rgb_frame is not None:
             frame = self.snapshot.rgb_frame
-            camera_surface = pygame.surfarray.make_surface(
-                np.transpose(frame, (1, 0, 2))
-            )
-            self.screen.blit(camera_surface, (x, y))
+            if self._preview_frame is not frame:
+                self._preview_frame = frame
+                self._preview_surface = pygame.surfarray.make_surface(np.transpose(frame, (1, 0, 2)))
+            self.screen.blit(self._preview_surface, (x, y))
         else:
             pygame.draw.rect(
                 self.screen,
